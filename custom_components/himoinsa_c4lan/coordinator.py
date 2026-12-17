@@ -16,6 +16,7 @@ from .const import (
     CONNECT_TIMEOUT,
     DOMAIN,
     ENGINE_HOURS_ADDR,
+    FAILURE_THRESHOLD,
     INPUT_REG_COUNT,
     INPUT_REG_START,
 )
@@ -57,14 +58,53 @@ class HimoinsaCoordinator(DataUpdateCoordinator[dict]):
         self._host = host
         self._port = port
         self._client = AsyncModbusTcpClient(host, port=port, timeout=CONNECT_TIMEOUT)
+        self._failed_polls = 0
 
     async def _async_update_data(self) -> dict:
-        if not self._client.connected:
-            await self._client.connect()
-        if not self._client.connected:
-            raise UpdateFailed(f"Cannot connect to {self._host}:{self._port}")
+        """Poll the device, riding out short blips.
 
+        The C4LAN drops idle TCP sessions and occasionally misses a reply, so
+        a single failed read says little. Each poll gets one retry on a fresh
+        connection, and the last good data is kept until
+        ``FAILURE_THRESHOLD`` consecutive polls have failed. Only then is the
+        update reported as failed, which is what turns the entities
+        unavailable and the Connection sensor off.
+        """
         try:
+            data = await self._async_read_with_retry()
+        except UpdateFailed as err:
+            self._failed_polls += 1
+            if self.data is None or self._failed_polls >= FAILURE_THRESHOLD:
+                raise
+            _LOGGER.debug(
+                "Poll %d/%d failed, keeping last data: %s",
+                self._failed_polls, FAILURE_THRESHOLD, err,
+            )
+            return self.data
+        self._failed_polls = 0
+        return data
+
+    async def _async_read_with_retry(self) -> dict:
+        """Read once; on failure drop the socket and try once more."""
+        try:
+            return await self._async_read()
+        except UpdateFailed as err:
+            _LOGGER.debug("Read failed, retrying on a fresh connection: %s", err)
+            self._client.close()
+        try:
+            return await self._async_read()
+        except UpdateFailed:
+            # Leave no half-dead socket behind for the next poll.
+            self._client.close()
+            raise
+
+    async def _async_read(self) -> dict:
+        try:
+            if not self._client.connected:
+                await self._client.connect()
+            if not self._client.connected:
+                raise UpdateFailed(f"Cannot connect to {self._host}:{self._port}")
+
             # Live telemetry block (addresses 7..31). Addresses 0..6 are
             # grid-only and would fail the whole read, so we start at 7.
             regs = await async_read(
@@ -95,7 +135,7 @@ class HimoinsaCoordinator(DataUpdateCoordinator[dict]):
                 "registers": registers,
                 "coils": {i: bool(b) for i, b in enumerate(coils.bits[:COIL_COUNT])},
             }
-        except ModbusException as err:
+        except (ModbusException, OSError) as err:
             raise UpdateFailed(f"Modbus error: {err}") from err
 
     async def async_shutdown(self) -> None:

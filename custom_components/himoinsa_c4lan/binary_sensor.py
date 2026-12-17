@@ -96,7 +96,7 @@ class HimoinsaBinarySensor(HimoinsaEntity, BinarySensorEntity):
 
 
 class HimoinsaConnectionSensor(HimoinsaEntity, BinarySensorEntity):
-    """Connectivity sensor: on = device reachable, off = polling failed.
+    """Connectivity sensor: on = device reachable, off = several polls in a row failed.
 
     Unlike the other entities, this stays *available* when the device drops,
     so it reports 'off' instead of becoming unavailable — which makes it

@@ -13,6 +13,8 @@ DEFAULT_PORT = 502
 DEFAULT_SLAVE = 1
 DEFAULT_SCAN_INTERVAL = 30  # seconds
 CONNECT_TIMEOUT = 5
+# Consecutive failed polls before the device is reported as unreachable.
+FAILURE_THRESHOLD = 3
 
 # --- Himoinsa C4LAN Modbus map (verified against the official app) ---
 # Live telemetry is in INPUT REGISTERS (function 04). Addresses 0..6 are
