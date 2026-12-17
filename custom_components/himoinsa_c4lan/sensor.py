@@ -21,7 +21,7 @@ from homeassistant.const import (
     UnitOfTemperature,
     UnitOfTime,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, NOT_AVAILABLE
@@ -35,6 +35,8 @@ class HimoinsaSensorEntityDescription(SensorEntityDescription):
 
     register: int
     scale: float = 1.0
+    # Two's-complement register (temperatures go below zero).
+    signed: bool = False
 
 
 SENSORS: tuple[HimoinsaSensorEntityDescription, ...] = (
@@ -124,7 +126,7 @@ SENSORS: tuple[HimoinsaSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.VOLTAGE, state_class=SensorStateClass.MEASUREMENT,
     ),
     HimoinsaSensorEntityDescription(
-        key="coolant_temperature", name="Coolant temperature", register=29, scale=10,
+        key="coolant_temperature", name="Coolant temperature", register=29, scale=10, signed=True,
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE, state_class=SensorStateClass.MEASUREMENT,
     ),
@@ -134,7 +136,7 @@ SENSORS: tuple[HimoinsaSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.PRESSURE, state_class=SensorStateClass.MEASUREMENT,
     ),
     HimoinsaSensorEntityDescription(
-        key="auxiliary_temperature", name="Auxiliary temperature", register=31, scale=10,
+        key="auxiliary_temperature", name="Auxiliary temperature", register=31, scale=10, signed=True,
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE, state_class=SensorStateClass.MEASUREMENT,
     ),
@@ -157,6 +159,31 @@ async def async_setup_entry(
     )
 
 
+# A signed register holds -0.1 / -0.2 as 0xFFFF / 0xFFFE, the same raw values
+# the controller uses for "sensor not present". The two are told apart by
+# continuity: a real temperature only gets there from a neighbouring reading,
+# so the marker counts as a measurement when the last valid value was within
+# this many units of zero, and as "not available" otherwise.
+NEAR_ZERO = 1.0
+
+
+def decode(
+    raw: int | None, scale: float, signed: bool, previous: float | None
+) -> float | int | None:
+    """Turn a raw input register into a sensor value (None = not available)."""
+    if raw is None:
+        return None
+    if raw in NOT_AVAILABLE and not (
+        signed and previous is not None and abs(previous) <= NEAR_ZERO
+    ):
+        return None
+    if signed and raw >= 0x8000:
+        raw -= 0x10000
+    if scale != 1:
+        return round(raw / scale, 1)
+    return raw
+
+
 class HimoinsaSensor(HimoinsaEntity, SensorEntity):
     """A single scaled input-register sensor."""
 
@@ -170,12 +197,22 @@ class HimoinsaSensor(HimoinsaEntity, SensorEntity):
     ) -> None:
         super().__init__(coordinator, entry_id, description.key)
         self.entity_description = description
+        self._last_valid: float | int | None = None
+        self._update_value()
 
-    @property
-    def native_value(self) -> float | int | None:
-        raw = self.coordinator.data["registers"].get(self.entity_description.register)
-        if raw is None or raw in NOT_AVAILABLE:
-            return None
-        if self.entity_description.scale != 1:
-            return round(raw / self.entity_description.scale, 1)
-        return raw
+    def _update_value(self) -> None:
+        description = self.entity_description
+        value = decode(
+            self.coordinator.data["registers"].get(description.register),
+            description.scale,
+            description.signed,
+            self._last_valid,
+        )
+        if value is not None:
+            self._last_valid = value
+        self._attr_native_value = value
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._update_value()
+        super()._handle_coordinator_update()
